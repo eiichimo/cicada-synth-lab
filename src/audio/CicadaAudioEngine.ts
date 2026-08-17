@@ -1,5 +1,12 @@
 import { envelopeDuration, sanitizePatch } from '../dsp/parameters'
+import {
+  copyExperimentState,
+  createExperimentState,
+  resolveAudioRouting,
+} from '../experiment/experimentState'
+import type { ExperimentState } from '../types/experiment'
 import type { CicadaPatch } from '../types/patch'
+import { AuditionGate } from './AuditionGate'
 import { ExciterModule } from './ExciterModule'
 import { MasterModule } from './MasterModule'
 import { ResonatorModule } from './ResonatorModule'
@@ -17,15 +24,18 @@ export class CicadaAudioEngine {
   private exciter: ExciterModule | null = null
   private resonator: ResonatorModule | null = null
   private vca: VcaModule | null = null
+  private auditionGate: AuditionGate | null = null
   private master: MasterModule | null = null
   private patch: CicadaPatch
+  private experiment: ExperimentState
   private loopTimer: ReturnType<typeof setTimeout> | null = null
   private stateTimer: ReturnType<typeof setTimeout> | null = null
   private listeners = new Set<EngineListener>()
   private state: EngineState = { audioReady: false, voicing: false }
 
-  constructor(initialPatch: CicadaPatch) {
+  constructor(initialPatch: CicadaPatch, initialExperiment = createExperimentState()) {
     this.patch = sanitizePatch(initialPatch)
+    this.experiment = copyExperimentState(initialExperiment)
   }
 
   get analyser(): AnalyserNode | null {
@@ -40,15 +50,22 @@ export class CicadaAudioEngine {
 
   async startAudio(): Promise<void> {
     if (!this.context) {
+      const routing = resolveAudioRouting(this.experiment)
       this.context = new AudioContext({ latencyHint: 'interactive' })
       this.exciter = new ExciterModule(this.context, this.patch.exciter)
-      this.resonator = new ResonatorModule(this.context, this.patch.resonator)
-      this.vca = new VcaModule(this.context, this.patch.lfo)
+      this.resonator = new ResonatorModule(
+        this.context,
+        this.patch.resonator,
+        routing.resonatorEnabled,
+      )
+      this.vca = new VcaModule(this.context, this.patch.lfo, routing)
+      this.auditionGate = new AuditionGate(this.context)
       this.master = new MasterModule(this.context, this.patch.master)
 
       this.exciter.output.connect(this.resonator.input)
       this.resonator.output.connect(this.vca.input)
-      this.vca.output.connect(this.master.input)
+      this.vca.output.connect(this.auditionGate.input)
+      this.auditionGate.output.connect(this.master.input)
     }
 
     await this.context.resume()
@@ -67,6 +84,13 @@ export class CicadaAudioEngine {
     }
   }
 
+  setExperimentState(nextExperiment: ExperimentState): void {
+    this.experiment = copyExperimentState(nextExperiment)
+    const routing = resolveAudioRouting(this.experiment)
+    this.resonator?.setProcessed(routing.resonatorEnabled)
+    this.vca?.setRouting(routing)
+  }
+
   async trigger(): Promise<void> {
     await this.startAudio()
     this.clearTimers()
@@ -77,6 +101,7 @@ export class CicadaAudioEngine {
   stop(): void {
     this.clearTimers()
     this.vca?.stop()
+    this.auditionGate?.stop()
     this.setState({ voicing: false })
   }
 
@@ -91,6 +116,7 @@ export class CicadaAudioEngine {
     this.exciter?.dispose()
     this.resonator?.dispose()
     this.vca?.dispose()
+    this.auditionGate?.dispose()
     this.master?.dispose()
     await this.context?.close()
     this.listeners.clear()
@@ -98,7 +124,9 @@ export class CicadaAudioEngine {
 
   private triggerCycle(): void {
     if (!this.vca) return
+    const duration = envelopeDuration(this.patch.envelope)
     this.vca.trigger(this.patch.envelope)
+    this.auditionGate?.trigger(duration)
 
     if (this.patch.envelope.loop) {
       this.scheduleNextLoop()
@@ -107,7 +135,7 @@ export class CicadaAudioEngine {
 
     this.stateTimer = setTimeout(() => {
       this.setState({ voicing: false })
-    }, envelopeDuration(this.patch.envelope) * 1000 + 30)
+    }, duration * 1000 + 30)
   }
 
   private scheduleNextLoop(): void {

@@ -1,5 +1,5 @@
 import type { ResonatorPatch } from '../types/patch'
-import { smoothParam } from './audioParam'
+import { crossfadePair, smoothParam } from './audioParam'
 
 interface ResonatorVoice {
   filter: BiquadFilterNode
@@ -11,14 +11,21 @@ export class ResonatorModule {
   readonly output: GainNode
 
   private readonly voices: ResonatorVoice[]
+  private readonly dry: GainNode
+  private readonly processed: GainNode
 
   constructor(
     private readonly context: AudioContext,
     patch: ResonatorPatch,
+    processedEnabled = true,
   ) {
     this.input = context.createGain()
     this.output = context.createGain()
+    this.dry = context.createGain()
+    this.processed = context.createGain()
     this.output.gain.value = 0.72
+    this.input.connect(this.dry).connect(this.output)
+    this.processed.connect(this.output)
 
     // The bank is two-voice ready; Phase 1 exposes the first resonator only.
     this.voices = Array.from({ length: 2 }, (_, index) => {
@@ -26,15 +33,26 @@ export class ResonatorModule {
       const level = context.createGain()
       filter.type = 'bandpass'
       level.gain.value = index === 0 ? patch.gain : 0
-      this.input.connect(filter).connect(level).connect(this.output)
+      this.input.connect(filter).connect(level).connect(this.processed)
       return { filter, level }
     })
 
     this.update(patch, true)
+    this.setProcessed(processedEnabled, true)
   }
 
   update(patch: ResonatorPatch, immediate = false): void {
     this.updateVoice(0, patch, immediate)
+  }
+
+  setProcessed(enabled: boolean, immediate = false): void {
+    crossfadePair(
+      this.dry.gain,
+      this.processed.gain,
+      enabled,
+      this.context.currentTime,
+      immediate,
+    )
   }
 
   updateVoice(index: 0 | 1, patch: ResonatorPatch, immediate = false): void {
@@ -57,6 +75,8 @@ export class ResonatorModule {
   dispose(): void {
     this.input.disconnect()
     this.output.disconnect()
+    this.dry.disconnect()
+    this.processed.disconnect()
     this.voices.forEach(({ filter, level }) => {
       filter.disconnect()
       level.disconnect()

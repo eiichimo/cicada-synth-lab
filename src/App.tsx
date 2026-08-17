@@ -9,6 +9,9 @@ import {
   VolumeX,
 } from 'lucide-react'
 import { CicadaAudioEngine, type EngineState } from './audio/CicadaAudioEngine'
+import { ExperimentConsole } from './components/ExperimentConsole'
+import { ExperimentFlow } from './components/ExperimentFlow'
+import { ModuleExperimentControls } from './components/ModuleExperimentControls'
 import { ModulePanel } from './components/ModulePanel'
 import { ParameterControl } from './components/ParameterControl'
 import { SignalArrow } from './components/SignalArrow'
@@ -17,6 +20,22 @@ import { Visualizer } from './components/Visualizer'
 import { WaveformControl } from './components/WaveformControl'
 import { clonePatch, PRESETS } from './data/presets'
 import { PARAMETER_LIMITS } from './dsp/parameters'
+import {
+  activateComparisonSlot,
+  calculateSignalFlow,
+  createComparisonState,
+  createExperimentState,
+  markComparisonModified,
+  recallComparisonSlot,
+  saveComparisonSlot,
+  toggleBypass,
+  toggleSolo,
+} from './experiment/experimentState'
+import type {
+  BypassableModuleId,
+  ComparisonSlot,
+  ExperimentModuleId,
+} from './types/experiment'
 import type { CicadaPatch } from './types/patch'
 
 const INITIAL_ENGINE_STATE: EngineState = { audioReady: false, voicing: false }
@@ -27,13 +46,21 @@ export default function App() {
   const [engineState, setEngineState] = useState(INITIAL_ENGINE_STATE)
   const [analyser, setAnalyser] = useState<AnalyserNode | null>(null)
   const [audioError, setAudioError] = useState('')
-  const [engine] = useState(() => new CicadaAudioEngine(clonePatch()))
+  const [experiment, setExperiment] = useState(createExperimentState)
+  const [comparison, setComparison] = useState(createComparisonState)
+  const [engine] = useState(
+    () => new CicadaAudioEngine(clonePatch(), createExperimentState()),
+  )
 
   useEffect(() => engine.subscribe(setEngineState), [engine])
 
   useEffect(() => {
     engine.setPatch(patch)
   }, [engine, patch])
+
+  useEffect(() => {
+    engine.setExperimentState(experiment)
+  }, [engine, experiment])
 
   useEffect(
     () => () => {
@@ -80,7 +107,57 @@ export default function App() {
     }))
   }
 
+  const toggleModuleBypass = (module: BypassableModuleId) => {
+    setExperiment((current) => toggleBypass(current, module))
+    setComparison((current) => markComparisonModified(current))
+  }
+
+  const toggleModuleSolo = (module: ExperimentModuleId) => {
+    setExperiment((current) => toggleSolo(current, module))
+    setComparison((current) => markComparisonModified(current))
+  }
+
+  const storeComparison = (slot: ComparisonSlot) => {
+    setComparison((current) => saveComparisonSlot(current, slot, experiment))
+  }
+
+  const selectComparison = (slot: ComparisonSlot) => {
+    const snapshot = recallComparisonSlot(comparison, slot)
+    if (!snapshot) {
+      storeComparison(slot)
+      return
+    }
+
+    setExperiment(snapshot)
+    setComparison((current) => activateComparisonSlot(current, slot))
+  }
+
   const limits = PARAMETER_LIMITS
+  const currentFlow = calculateSignalFlow(experiment)
+  const displayState = (module: ExperimentModuleId) => {
+    const node = currentFlow.nodes.find((candidate) => candidate.id === module)
+    if (!node) return { state: 'active' as const, label: 'ACTIVE' }
+    if (node.isSolo) {
+      return {
+        state: 'solo' as const,
+        label: node.state === 'bypassed' ? 'SOLO / BYPASS' : 'SOLO PATH',
+      }
+    }
+    if (node.state === 'bypassed') {
+      return {
+        state: 'bypassed' as const,
+        label: node.bypassReason === 'solo' ? 'SOLO SKIP' : 'BYPASSED',
+      }
+    }
+    if (node.state === 'excluded') return { state: 'excluded' as const, label: 'OUT OF PATH' }
+    return { state: 'active' as const, label: 'ACTIVE' }
+  }
+  const exciterState = displayState('exciter')
+  const resonatorState = displayState('resonator')
+  const envelopeState = displayState('envelope')
+  const lfoState = displayState('lfo')
+  const envelopeFlowNode = currentFlow.nodes.find((node) => node.id === 'envelope')
+  const lfoFlowNode = currentFlow.nodes.find((node) => node.id === 'lfo')
   const specimenSrc = `${import.meta.env.BASE_URL}assets/cicada-specimen.webp`
 
   return (
@@ -99,7 +176,7 @@ export default function App() {
           <div>
             <span>SPECIMEN</span>
             <strong>TYMBAL MODEL</strong>
-            <small>PHASE 01 / FIXED ROUTING</small>
+            <small>PHASE 01.5 / ROUTING STUDY</small>
           </div>
           <img src={specimenSrc} alt="Scientific illustration of a cicada specimen" />
         </div>
@@ -193,11 +270,20 @@ export default function App() {
 
         {audioError && <p className="audio-error">{audioError}</p>}
 
+        <ExperimentConsole
+          experiment={experiment}
+          comparison={comparison}
+          onSelect={selectComparison}
+          onStore={storeComparison}
+        />
+
         <section className="routing-strip" aria-label="Signal flow">
           <span>SIGNAL FLOW</span>
           <div aria-hidden="true" />
-          <code>IMPULSE → RESONANCE → VCA → MASTER</code>
+          <code>{currentFlow.summary}</code>
         </section>
+
+        <ExperimentFlow flow={currentFlow} />
 
         <div className="signal-flow">
           <ModulePanel
@@ -206,7 +292,14 @@ export default function App() {
             title="EXCITER"
             subtitle="TYMBAL IMPULSE ARRAY"
             tone="source"
+            state={exciterState.state}
+            stateLabel={exciterState.label}
           >
+            <ModuleExperimentControls
+              module="exciter"
+              solo={experiment.solo === 'exciter'}
+              onToggleSolo={toggleModuleSolo}
+            />
             <ParameterControl
               label="PULSE RATE"
               value={patch.exciter.rate}
@@ -256,7 +349,16 @@ export default function App() {
             title="RESONATOR"
             subtitle="ABDOMINAL CAVITY / BP-1"
             tone="filter"
+            state={resonatorState.state}
+            stateLabel={resonatorState.label}
           >
+            <ModuleExperimentControls
+              module="resonator"
+              solo={experiment.solo === 'resonator'}
+              bypassed={experiment.bypass.resonator}
+              onToggleSolo={toggleModuleSolo}
+              onToggleBypass={toggleModuleBypass}
+            />
             <ParameterControl
               label="CENTER FREQUENCY"
               value={patch.resonator.frequency}
@@ -304,7 +406,11 @@ export default function App() {
               <div className="vca-routing">
                 <div>
                   <span>LFO CV</span>
-                  <strong>{Math.round(patch.lfo.depth * 100)}%</strong>
+                  <strong>
+                    {lfoFlowNode?.state === 'active'
+                      ? `${Math.round(patch.lfo.depth * 100)}%`
+                      : 'DRY'}
+                  </strong>
                 </div>
                 <div className="vca-routing__merge" aria-hidden="true">
                   <span />
@@ -313,7 +419,13 @@ export default function App() {
                 </div>
                 <div>
                   <span>ENV CV</span>
-                  <strong>{patch.envelope.loop ? 'LOOP' : 'AHR'}</strong>
+                  <strong>
+                    {envelopeFlowNode?.state === 'active'
+                      ? patch.envelope.loop
+                        ? 'LOOP'
+                        : 'AHR'
+                      : 'DRY'}
+                  </strong>
                 </div>
               </div>
             </ModulePanel>
@@ -343,7 +455,16 @@ export default function App() {
               title="LFO"
               subtitle="GROUPING OSCILLATOR"
               tone="control"
+              state={lfoState.state}
+              stateLabel={lfoState.label}
             >
+              <ModuleExperimentControls
+                module="lfo"
+                solo={experiment.solo === 'lfo'}
+                bypassed={experiment.bypass.lfo}
+                onToggleSolo={toggleModuleSolo}
+                onToggleBypass={toggleModuleBypass}
+              />
               <WaveformControl
                 value={patch.lfo.waveform}
                 onChange={(waveform) => updateSection('lfo', { waveform })}
@@ -376,7 +497,16 @@ export default function App() {
               title="ENVELOPE"
               subtitle="SINGLE CALL CONTOUR"
               tone="control"
+              state={envelopeState.state}
+              stateLabel={envelopeState.label}
             >
+              <ModuleExperimentControls
+                module="envelope"
+                solo={experiment.solo === 'envelope'}
+                bypassed={experiment.bypass.envelope}
+                onToggleSolo={toggleModuleSolo}
+                onToggleBypass={toggleModuleBypass}
+              />
               <ParameterControl
                 label="ATTACK"
                 value={patch.envelope.attack}
@@ -423,7 +553,7 @@ export default function App() {
       </main>
 
       <footer className="lab-footer">
-        <span>CSL / MODEL 0.1</span>
+        <span>CSL / MODEL 0.1.5</span>
         <span>WEB AUDIO SIGNAL LABORATORY</span>
         <span>48 kHz NOMINAL</span>
       </footer>

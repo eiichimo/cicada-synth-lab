@@ -4,13 +4,12 @@ Web Audio APIでセミの発音機構を分解し、耳で検証するための�
 
 ## 音響モデル
 
-Phase 1では、セミの一声を次の固定シグナルチェーンとして簡略化しています。
+セミの一声を次の固定シグナルチェーンとして簡略化しています。
 
 ```text
-IMPULSE / EXCITER -> RESONATOR -> VCA -> MASTER -> OUTPUT
-                                      ^
-                                      |
-                                LFO + ENVELOPE
+IMPULSE / EXCITER -> RESONATOR -> ENVELOPE GAIN -> LFO GAIN -> MASTER
+                                                                  |
+                                                          COMPRESSOR -> OUTPUT
 ```
 
 - **Exciter**: tymbalの高速な励振を、周期的に並ぶ短い双極性インパルスとしてモデル化
@@ -33,6 +32,35 @@ IMPULSE / EXCITER -> RESONATOR -> VCA -> MASTER -> OUTPUT
 - スマートフォン対応UI
 
 `Higurashi Experiment`はヒグラシの正確な再現をうたうものではなく、「高速パルス -> 共鳴 -> 低速振幅変調」を検証する実験的プリセットです。
+
+## Phase 1.5: Module Experiment
+
+Phase 1.5では音色を作る機能ではなく、既存DSPの各段が最終音へ与える寄与を切り分ける比較実験機能を追加しています。
+
+### Module Bypass
+
+Resonator、Envelope、LFOは個別かつ複数同時にBypassできます。各段にはprocessed pathとunity dry pathがあり、パラメータを擬似的に変更するのではなく信号経路を25 msのGainNode crossfadeで切り替えます。
+
+EnvelopeをBypassするとAHR Gainはdry pathへ切り替わります。独立したAudition Gateが一声の開始・終了だけを短くfadeするため、One Shot、Loop、Stopは引き続き機能します。
+
+### Module Solo
+
+Soloは一般的なDAWのSoloではなく、「発音チェーンのこの段階までを聴く」操作です。同時に選べるSoloは1つです。
+
+| Solo | 聴取する経路 |
+| --- | --- |
+| Exciter | Exciter -> Master |
+| Resonator | Exciter -> Resonator -> Master |
+| Envelope | Exciter -> Resonator -> Envelope -> Master |
+| LFO | Exciter -> Resonator -> LFO modulation -> Master |
+
+明示的なBypassはSolo経路内でも維持されます。例えばEnvelope SoloとResonator Bypassを組み合わせれば、共鳴を除いたEnvelope段階を比較できます。
+
+### A/B Comparison
+
+A/Bは現在のBypassとSoloだけを一時保存します。空のA/Bボタンを押すと初回保存され、保存後はA/Bボタンだけで瞬時にrecallできます。隣の保存アイコンで現在状態を上書きできます。Patchパラメータは保存しないため、同じ音色のままrouting条件だけを比較できます。
+
+これらを使い、`Raw Exciter -> + Resonator -> + Envelope -> + LFO`の順に、セミ音が構築される過程を耳で確認できます。
 
 ## 開発環境
 
@@ -67,7 +95,9 @@ workflow定義は[`.github/workflows/deploy-pages.yml`](.github/workflows/deploy
 
 ## 設計
 
-Reactは`CicadaPatch`の状態を管理し、`CicadaAudioEngine`へ変更を渡します。AudioNodeはUIコンポーネントに保持せず、Exciter、Resonator、VCA、Masterの各モジュールが所有します。パルス生成、パラメータ制約、プリセットデータはAudioContext非依存でテストできます。
+Reactは音色を表す`CicadaPatch`と、比較操作を表す`ExperimentState`を分離して管理し、`CicadaAudioEngine`へ変更を渡します。`ExperimentState`はResonator / Envelope / LFOのBypass booleanと、単一のSolo module IDだけを保持します。Presetは音色の再現性を保つため`CicadaPatch`のみを変更し、実験条件は変更しません。
+
+AudioNodeはUIコンポーネントに保持せず、Exciter、Resonator、VCA、Audition Gate、Masterの各モジュールが所有します。Solo / Bypass routing、signal flow、A/B snapshotはAudioContext非依存の純粋関数で計算し、unit testできます。
 
 ## 今後の予定
 
@@ -79,4 +109,4 @@ Reactは`CicadaPatch`の状態を管理し、`CicadaAudioEngine`へ変更を渡�
 - patch JSON import / export
 - WAV録音 / export
 
-現在はPhase 1です。自由配線、録音、複数個体、独自AudioWorkletは未実装です。
+現在はPhase 1.5です。自由配線、録音、JSON import / export、2nd Resonator UI、複数個体、独自AudioWorkletは未実装です。
